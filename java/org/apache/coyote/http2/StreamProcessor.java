@@ -507,6 +507,13 @@ class StreamProcessor extends AbstractProcessor implements NonPipeliningProcesso
      * The checks performed below are based on the checks in Http11InputBuffer.
      */
     private boolean validateRequest() {
+        // Check for issues during header processing. Include:
+        // - invalid (incorrectly formatted) :authority header
+        // - invalid (incorrectly formatted) host header
+        if (request.getNote(Request.NOTE_BAD_REQUEST) != null) {
+            return false;
+        }
+
         HttpParser httpParser = ((AbstractHttp11Protocol<?>) handler.getProtocol().getHttp11Protocol()).getHttpParser();
 
         // Method name must be a token

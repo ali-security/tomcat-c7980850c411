@@ -16,6 +16,7 @@
  */
 package org.apache.coyote.http2;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,6 +28,9 @@ import org.apache.catalina.connector.Connector;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.coyote.ContinueResponseTiming;
 import org.apache.tomcat.util.http.MimeHeaders;
+import org.apache.tomcat.util.net.SSLHostConfig;
+import org.apache.tomcat.util.net.SSLHostConfigCertificate;
+import org.apache.tomcat.util.net.TesterSupport;
 
 /**
  * Unit tests for Section 8.1 of <a href="https://tools.ietf.org/html/rfc7540">RFC 7540</a>. <br>
@@ -352,6 +356,59 @@ public class TestHttp2Section_8_1 extends Http2TestBase {
 
 
     @Test
+    public void testHostHeaderInvalid() throws Exception {
+        http2Connect();
+
+        // A valid :authority with an unparseable host header gets a 400
+        // response and does not close the connection
+        List<Header> headers = new ArrayList<>(5);
+        headers.add(new Header(":method", "GET"));
+        headers.add(new Header(":scheme", "http"));
+        headers.add(new Header(":path", "/simple"));
+        headers.add(new Header(":authority", "localhost:" + getPort()));
+        headers.add(new Header("host", "local!host:" + getPort()));
+
+        byte[] headersFrameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+
+        buildGetRequest(headersFrameHeader, headersPayload, null, headers, 3);
+
+        writeFrame(headersFrameHeader, headersPayload);
+
+        parser.readFrame();
+
+        String trace = output.getTrace();
+        Assert.assertTrue(trace, trace.contains("3-Header-[:status]-[400]"));
+    }
+
+
+    @Test
+    public void testAuthorityHeaderInvalid() throws Exception {
+        http2Connect();
+
+        // An unparseable :authority leaves the request with no host, which is
+        // rejected as a missing required header, as in 9.0.106
+        List<Header> headers = new ArrayList<>(4);
+        headers.add(new Header(":method", "GET"));
+        headers.add(new Header(":scheme", "http"));
+        headers.add(new Header(":path", "/simple"));
+        headers.add(new Header(":authority", "local!host:" + getPort()));
+
+        byte[] headersFrameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+
+        buildGetRequest(headersFrameHeader, headersPayload, null, headers, 3);
+
+        writeFrame(headersFrameHeader, headersPayload);
+
+        parser.readFrame();
+
+        String trace = output.getTrace();
+        Assert.assertTrue(trace, trace.startsWith("0-Goaway-[3]-[1]-"));
+    }
+
+
+    @Test
     public void testHostHeaderDuplicate() throws Exception {
         http2Connect();
 
@@ -372,7 +429,7 @@ public class TestHttp2Section_8_1 extends Http2TestBase {
         parser.readFrame();
 
         String trace = output.getTrace();
-        Assert.assertTrue(trace, trace.contains("0-Goaway-[1]-[9]"));
+        Assert.assertTrue(trace, trace.contains("3-RST-[1]"));
     }
 
 
@@ -484,7 +541,7 @@ public class TestHttp2Section_8_1 extends Http2TestBase {
         parser.readFrame();
 
         String trace = output.getTrace();
-        Assert.assertTrue(trace, trace.contains("0-Goaway-[1]-[9]"));
+        Assert.assertTrue(trace, trace.contains("3-RST-[1]"));
     }
 
 
@@ -578,5 +635,76 @@ public class TestHttp2Section_8_1 extends Http2TestBase {
         headers.add(new Header("host", "localhost:" + getPort()));
 
         doInvalidPseudoHeaderTest(headers, "0-Goaway-[3]-[1]-");
+    }
+
+
+    @Test
+    public void testAuthorityHeaderMissing() throws Exception {
+        // Every HTTP/2 request must provide an authority, either via the
+        // ":authority" pseudo header or a "host" header. A request that
+        // provides neither must be rejected.
+        http2Connect();
+
+        List<Header> headers = new ArrayList<>(3);
+        headers.add(new Header(":method", "GET"));
+        headers.add(new Header(":scheme", "http"));
+        headers.add(new Header(":path", "/simple"));
+
+        doInvalidPseudoHeaderTest(headers, "0-Goaway-[3]-[1]-");
+    }
+
+
+    @Test
+    public void testAuthoritySniMismatch() throws Exception {
+        enableHttp2(true);
+
+        // Add a separate TLS configuration for foobar
+        Tomcat tomcat = getTomcatInstance();
+        SSLHostConfig sslHostConfig = new SSLHostConfig();
+        SSLHostConfigCertificate certificate =
+                new SSLHostConfigCertificate(sslHostConfig, SSLHostConfigCertificate.Type.UNDEFINED);
+        sslHostConfig.addCertificate(certificate);
+        certificate.setCertificateKeystoreFile(new File(TesterSupport.LOCALHOST_RSA_JKS).getAbsolutePath());
+        certificate.setCertificateKeystorePassword(TesterSupport.JKS_PASS);
+        sslHostConfig.setHostName("foobar");
+        tomcat.getConnector().addSslHostConfig(sslHostConfig);
+
+        configureAndStartWebApplication();
+        // No SNI is sent for localhost so the default TLS configuration is used
+        openClientConnection(true);
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        // Authority matches the TLS configuration in use
+        sendSimpleGetRequest(3);
+        readSimpleGetResponse();
+        Assert.assertEquals(getSimpleResponseTrace(3), output.getTrace());
+        output.clearTrace();
+
+        // Authority uses a different TLS configuration
+        List<Header> headers = new ArrayList<>(4);
+        headers.add(new Header(":method", "GET"));
+        headers.add(new Header(":scheme", "https"));
+        headers.add(new Header(":path", "/simple"));
+        headers.add(new Header(":authority", "foobar:" + getPort()));
+
+        byte[] headersFrameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+
+        buildGetRequest(headersFrameHeader, headersPayload, null, headers , 5);
+
+        writeFrame(headersFrameHeader, headersPayload);
+
+        // Only the stream is reset
+        parser.readFrame();
+        String trace = output.getTrace();
+        Assert.assertTrue(trace, trace.contains("5-RST-[1]"));
+        output.clearTrace();
+
+        // The connection remains usable for other requests
+        sendSimpleGetRequest(7);
+        readSimpleGetResponse();
+        Assert.assertEquals(getSimpleResponseTrace(7), output.getTrace());
     }
 }
